@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#0b1220">
+<title>Jarvis Bowling</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#eef2f7;font-family:system-ui,sans-serif;padding:10px;max-width:560px;margin:auto}
+button,select,input{font:inherit;border:0;border-radius:10px;padding:10px;background:#1e293b;color:#fff}
+button:active{opacity:.7}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.row>*{flex:1}
+#power{width:100%;font-size:22px;font-weight:700;background:#16a34a;padding:16px}
+#power.on{background:#dc2626}
+.stage{position:relative;background:#000;border-radius:12px;overflow:hidden}
+.stage video,.stage img{width:100%;display:block}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%}
+#draw{touch-action:none}
+#status{text-align:center;font-size:20px;font-weight:700;margin:8px 0}
+.card{background:#111a2e;border-radius:12px;padding:10px;margin:10px 0}
+.ok{color:#4ade80}.bad{color:#f87171}.na{color:#94a3b8}
+.hide{display:none!important}
+img.still{width:100%;border-radius:8px}
+#dim{position:fixed;inset:0;background:#000;color:#555;display:flex;align-items:center;justify-content:center;z-index:9;font-size:18px;text-align:center}
+small{color:#94a3b8}
+</style>
+</head>
+<body>
+<button id="power">ON karo</button>
+<div id="status">App band hai</div>
+
+<div class="row">
+  <select id="arm"><option value="R">Right arm</option><option value="L">Left arm</option></select>
+  <select id="view"><option value="side">Camera side pe</option><option value="front">Camera saamne/peeche</option></select>
+  <select id="cam"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
+</div>
+
+<div class="stage" id="liveBox"><video id="live" playsinline muted></video><canvas id="skel"></canvas></div>
+
+<div class="row">
+  <button id="stopNow" class="hide">Ball ho gayi, replay dikhao</button>
+  <button id="dimBtn">Screen dim</button>
+  <button id="warm">Warm-up 5 min</button>
+</div>
+
+<div id="review" class="card hide">
+  <div class="stage"><video id="replay" playsinline muted loop></video><canvas id="draw"></canvas></div>
+  <div class="row">
+    <button data-speed="0.25">0.25x</button><button data-speed="0.5">0.5x</button><button data-speed="1">1x</button>
+  </div>
+  <div class="row">
+    <button id="back">◀ Frame</button><button id="pp">Play/Pause</button><button id="fwd">Frame ▶</button>
+  </div>
+  <div class="row">
+    <button id="toRel">Release pe jao</button><button id="clearLines">Lines mitao</button><button id="save">Video save</button>
+  </div>
+  <small>Video pe ungli se line khinch sakte ho.</small>
+  <div id="result"></div>
+  <div>Ball kahan giri?</div>
+  <div class="row" id="lengths">
+    <button>Yorker</button><button>Full</button><button>Good</button><button>Short</button><button>Wide</button>
+  </div>
+  <div class="row">
+    <button id="next" style="background:#2563eb">Agli ball</button>
+    <button id="del">Ye ball nahi thi</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row"><label style="flex:2">Target overs</label><input id="target" type="number" min="1" value="6"></div>
+  <div id="report"></div>
+  <div class="row" id="compare"></div>
+</div>
+
+<div id="dim" class="hide">Screen dim hai. App chal rahi hai.<br>Wapas aane ke liye tap karo.</div>
+
+<script type="module">
+const VER='0.10.14';
+const CDN=`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const $=id=>document.getElementById(id);
+const live=$('live'),skel=$('skel'),replay=$('replay'),draw=$('draw');
+
+let on=false,state='off',stream=null,pose=null,rec=null,chunks=[],recStart=0;
+let seen=0,lost=0,peak=null,release=null,follow=false,stopTimer=null,countTimer=null,warmTimer=null,wake=null;
+let lastRun=0,videoUrl=null,videoExt='webm',current=null,best=null,session=[];
+const frame=document.createElement('canvas');
+
+const load=()=>{try{return JSON.parse(localStorage.getItem('bowlDays'))||{}}catch{return{}}};
+const store=d=>{try{localStorage.setItem('bowlDays',JSON.stringify(d))}catch{}};
+const dayKey=(t=new Date())=>`${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`;
+
+function say(text){
+  try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang='hi-IN';u.rate=.95;speechSynthesis.speak(u)}catch{}
+}
+const status=t=>{$('status').textContent=t;};
+
+/* ---------- ON / OFF ---------- */
+$('power').onclick=()=>on?turnOff():turnOn();
+
+async function turnOn(){
+  $('power').disabled=true;status('Camera aur model load ho raha hai...');
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:$('cam').value,width:{ideal:1280},height:{ideal:720},frameRate:{ideal:60}}});
+    live.srcObject=stream;await live.play();
+    if(!pose){
+      const {FilesetResolver,PoseLandmarker}=await import(`${CDN}/vision_bundle.mjs`);
+      const files=await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+      pose=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',numPoses:1});
+    }
+  }catch(e){
+    stream?.getTracks().forEach(t=>t.stop());stream=null;
+    $('power').disabled=false;status('Error: '+e.message);return;
+  }
+  on=true;$('power').disabled=false;$('power').textContent='OFF karo';$('power').classList.add('on');
+  try{wake=await navigator.wakeLock.request('screen')}catch{}
+  checkBattery();
+  countdown(10);
+  requestAnimationFrame(loop);
+}
+
+function turnOff(){
+  on=false;state='off';
+  clearTimeout(stopTimer);clearInterval(countTimer);clearInterval(warmTimer);
+  dropRecording();
+  stream?.getTracks().forEach(t=>t.stop());stream=null;live.srcObject=null;
+  wake?.release().catch(()=>{});wake=null;
+  try{speechSynthesis.cancel()}catch{}
+  skel.getContext('2d').clearRect(0,0,skel.width,skel.height);
+  $('power').textContent='ON karo';$('power').classList.remove('on');
+  $('stopNow').classList.add('hide');$('dim').classList.add('hide');$('liveBox').classList.remove('hide');
+  status('App band hai');
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&on)turnOff()});
+
+async function checkBattery(){
+  try{const b=await navigator.getBattery();if(!b.charging&&b.level<=.2){say('Battery kam hai');alert('Battery '+Math.round(b.level*100)+'% hai')}}catch{}
+}
+
+function countdown(n){
+  state='count';replay.pause();clearInterval(warmTimer);$('liveBox').classList.remove('hide');
+  clearInterval(countTimer);
+  status(`Apni jagah pe jao: ${n}`);
+  countTimer=setInterval(()=>{
+    n--;
+    if(n>0)status(`Apni jagah pe jao: ${n}`);
+    else{clearInterval(countTimer);waitMode();say('Tayyar')}
+  },1000);
+}
+function waitMode(){state='wait';seen=0;status('Tayyar. Frame mein aao.')}
+
+/* ---------- recording ---------- */
+function startRecording(){
+  const type=['video/mp4;codecs=avc1','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
+  chunks=[];peak=release=null;follow=false;lost=0;
+  rec=new MediaRecorder(stream,type?{mimeType:type,videoBitsPerSecond:5e6}:{});
+  videoExt=type.includes('mp4')?'mp4':'webm';
+  rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
+  rec.start();recStart=performance.now();
+  state='rec';status('● Recording');$('stopNow').classList.remove('hide');
+}
+function dropRecording(){
+  if(rec&&rec.state!=='inactive'){rec.onstop=null;rec.stop()}
+  rec=null;
+}
+function finish(){
+  if(state!=='rec'&&state!=='after')return;
+  clearTimeout(stopTimer);state='review';$('stopNow').classList.add('hide');
+  rec.onstop=()=>showReview(new Blob(chunks,{type:rec.mimeType}));
+  rec.stop();
+}
+$('stopNow').onclick=finish;
+
+/* ---------- pose loop ---------- */
+function loop(now){
+  if(!on)return;
+  requestAnimationFrame(loop);
+  const gap=state==='wait'?200:30;
+  if(state==='review'||state==='count'||now-lastRun<gap||live.readyState<2)return;
+  lastRun=now;
+  const lm=pose.detectForVideo(live,now).landmarks?.[0];
+  drawSkeleton(skel,lm,live.videoWidth,live.videoHeight);
+  step(lm,performance.now());
+}
+
+const vis=p=>p&&(p.visibility??1)>.5;
+const fullBody=lm=>lm&&[11,12,23,24].every(i=>vis(lm[i]))&&(vis(lm[27])||vis(lm[28]));
+const ids=()=>$('arm').value==='R'
+  ?{s:12,e:14,w:16,h:24,fh:23,fk:25,fa:27}
+  :{s:11,e:13,w:15,h:23,fh:24,fk:26,fa:28};
+
+function step(lm,now){
+  if(state==='wait'){
+    seen=fullBody(lm)?seen+1:0;
+    if(seen>=3)startRecording();
+    return;
+  }
+  const i=ids();
+  if(state==='rec'){
+    if(!lm){if(++lost>60){dropRecording();$('stopNow').classList.add('hide');waitMode()}return}
+    lost=0;
+    const w=lm[i.w],s=lm[i.s],torso=Math.abs(lm[i.h].y-s.y);
+    if(vis(w)&&w.y<s.y-.3*torso){
+      if(!peak||w.y<peak.y){
+        frame.width=live.videoWidth;frame.height=live.videoHeight;
+        frame.getContext('2d').drawImage(live,0,0);
+        peak={y:w.y,lm,t:(now-recStart)/1000};
+      }
+    }else if(peak&&w.y>s.y){
+      release=peak;state='after';status('Ball! Follow-through...');
+      stopTimer=setTimeout(finish,2000);
+    }else if(!peak&&now-recStart>20000){
+      dropRecording();startRecording();
+    }
+  }
+  if(state==='after'&&lm&&vis(lm[i.w])&&lm[i.w].y>lm[i.h].y)follow=true;
+}
+
+const BONES=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+function drawSkeleton(c,lm,w,h,keep){
+  if(!keep){c.width=w;c.height=h}
+  const x=c.getContext('2d');
+  if(!lm)return;
+  x.strokeStyle='#22d3ee';x.lineWidth=Math.max(3,w/250);
+  for(const [a,b] of BONES){
+    if(!vis(lm[a])||!vis(lm[b]))continue;
+    x.beginPath();x.moveTo(lm[a].x*w,lm[a].y*h);x.lineTo(lm[b].x*w,lm[b].y*h);x.stroke();
+  }
+}
+
+/* ---------- analysis ---------- */
+function analyse(lm,w,h,view,followed){
+  const i=ids(),P=n=>({x:lm[n].x*w,y:lm[n].y*h});
+  const ang=(a,b,c)=>{const A=P(a),B=P(b),C=P(c);let d=Math.abs(Math.atan2(A.y-B.y,A.x-B.x)-Math.atan2(C.y-B.y,C.x-B.x))*180/Math.PI;return d>180?360-d:d};
+  const fromUp=(from,to)=>Math.abs(Math.atan2(to.x-from.x,from.y-to.y))*180/Math.PI;
+  const mid=(a,b)=>({x:(P(a).x+P(b).x)/2,y:(P(a).y+P(b).y)/2});
+  const out=[];
+  const check=(name,need,test,good,bad)=>{
+    if(!need.every(n=>vis(lm[n])))return out.push({name,ok:null,msg:'saaf nahi dikha'});
+    const ok=test();out.push({name,ok,msg:ok?good:bad});
+  };
+  check('Arm seedhi',[i.s,i.e,i.w],()=>ang(i.s,i.e,i.w)>=155,'achi seedhi','release pe kohni muri hui lag rahi hai');
+  check('Arm height',[i.s,i.w],()=>fromUp(P(i.s),P(i.w))<=35,'oonchi hai','arm neeche ya tirchi hai, aur oonchi lao');
+  const sh=[11,12,23,24];
+  if(view==='side'){
+    check('Front ghutna',[i.fh,i.fk,i.fa],()=>ang(i.fh,i.fk,i.fa)>=150,'mazboot hai','front ghutna zyada mur raha hai');
+    check('Kamar',sh,()=>fromUp(mid(23,24),mid(11,12))<=40,'theek hai','release pe kamar zyada jhuk rahi hai');
+  }else{
+    check('Sar',[0,...sh],()=>{const s=mid(11,12),p=mid(23,24);return Math.abs(P(0).x-p.x)/Math.hypot(s.x-p.x,s.y-p.y)<=.35},'seedha hai','sar ek taraf gir raha hai');
+    check('Kamar',sh,()=>fromUp(mid(23,24),mid(11,12))<=30,'theek hai','body side pe zyada jhuk rahi hai');
+  }
+  out.push({name:'Follow-through',ok:followed,msg:followed?'poora hua':'arm ko neeche tak poora ghumao'});
+  return out;
+}
+
+/* ---------- review ---------- */
+function showReview(blob){
+  if(!on)return;
+  if(videoUrl)URL.revokeObjectURL(videoUrl);
+  videoUrl=URL.createObjectURL(blob);
+  $('review').classList.remove('hide');$('liveBox').classList.add('hide');$('dim').classList.add('hide');
+  replay.src=videoUrl;
+  replay.onloadedmetadata=()=>{
+    draw.width=replay.videoWidth;draw.height=replay.videoHeight;
+    const go=()=>{replay.playbackRate=.5;replay.currentTime=0;replay.play().catch(()=>{})};
+    if(replay.duration===Infinity){ /* Chrome ki recording mein seek theek karne ke liye */
+      replay.ontimeupdate=()=>{replay.ontimeupdate=null;go()};
+      replay.currentTime=1e7;
+    }else go();
+  };
+  current=null;
+  let html='';
+  if(release){
+    const checks=analyse(release.lm,frame.width,frame.height,$('view').value,follow);
+    const done=checks.filter(c=>c.ok!==null);
+    const score=Math.round(10*done.filter(c=>c.ok).length/done.length);
+    const still=document.createElement('canvas');still.width=frame.width;still.height=frame.height;
+    still.getContext('2d').drawImage(frame,0,0);
+    drawSkeleton(still,release.lm,frame.width,frame.height,true);
+    const img=still.toDataURL('image/jpeg',.7);
+    current={score,img,length:null,prevBest:best};
+    session.push(current);
+    if(!best||score>=best.score)best=current;
+    html=`<h3>Ball ${session.length}: ${score}/10</h3><img class="still" src="${img}">`+
+      checks.map(c=>`<div class="${c.ok===null?'na':c.ok?'ok':'bad'}">${c.ok===null?'?':c.ok?'✔':'✘'} ${c.name}: ${c.msg}</div>`).join('');
+    const bad=checks.filter(c=>c.ok===false);
+    let talk=bad.length?bad.slice(0,2).map(c=>c.msg).join('. '):'Achi ball';
+    if(session.length%24===0)talk+='. 4 over ho gaye, thora aaram karo';
+    if(session.length===+$('target').value*6)talk+='. Target poora ho gaya';
+    say(talk);saveDay();
+  }else{
+    html='<div class="na">Release pakra nahi gaya. Video khud dekh lo.</div>';
+  }
+  $('result').innerHTML=html;
+  $('del').classList.toggle('hide',!current);
+  renderReport();
+}
+
+$('next').onclick=()=>{
+  $('review').classList.add('hide');
+  if(on)countdown(8);else $('liveBox').classList.remove('hide');
+};
+$('del').onclick=()=>{
+  if(current){session.pop();best=session.reduce((a,b)=>!a||b.score>=a.score?b:a,null);saveDay(-1,current.score);current=null}
+  $('next').click();renderReport();
+};
+document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=()=>{replay.playbackRate=+b.dataset.speed;replay.play()});
+$('pp').onclick=()=>replay.paused?replay.play():replay.pause();
+$('back').onclick=()=>{replay.pause();replay.currentTime=Math.max(0,replay.currentTime-1/30)};
+$('fwd').onclick=()=>{replay.pause();replay.currentTime+=1/30};
+$('toRel').onclick=()=>{if(release){replay.pause();replay.currentTime=release.t}};
+$('save').onclick=()=>{const a=document.createElement('a');a.href=videoUrl;a.download=`bowling-${Date.now()}.${videoExt}`;a.click()};
+$('lengths').onclick=e=>{
+  if(e.target.tagName!=='BUTTON'||!current)return;
+  current.length=e.target.textContent;renderReport();say(current.length);
+};
+
+/* line drawing */
+let from=null;
+const point=e=>{const r=draw.getBoundingClientRect();return[(e.clientX-r.left)*draw.width/r.width,(e.clientY-r.top)*draw.height/r.height]};
+draw.onpointerdown=e=>{from=point(e);draw.setPointerCapture(e.pointerId)};
+draw.onpointerup=e=>{
+  if(!from)return;const x=draw.getContext('2d'),to=point(e);
+  x.strokeStyle='#facc15';x.lineWidth=draw.width/200;x.beginPath();x.moveTo(...from);x.lineTo(...to);x.stroke();from=null;
+};
+$('clearLines').onclick=()=>draw.getContext('2d').clearRect(0,0,draw.width,draw.height);
+
+/* ---------- report and progress ---------- */
+function saveDay(n=1,score=current.score){
+  const d=load(),k=dayKey(),day=d[k]||{balls:0,total:0};
+  day.balls+=n;day.total+=n*score;d[k]=day;store(d);
+}
+function average(fromDay,toDay){
+  const d=load();let balls=0,total=0;
+  for(let i=fromDay;i<toDay;i++){const x=d[dayKey(new Date(Date.now()-i*864e5))];if(x){balls+=x.balls;total+=x.total}}
+  return balls?(total/balls).toFixed(1):'-';
+}
+function renderReport(){
+  const n=session.length,count={};
+  session.forEach(b=>b.length&&(count[b.length]=(count[b.length]||0)+1));
+  const avg=n?(session.reduce((a,b)=>a+b.score,0)/n).toFixed(1):'-';
+  $('report').innerHTML=`<b>Overs: ${Math.floor(n/6)}.${n%6} / ${+$('target').value}</b><br>
+    Aaj ka average: ${avg}<br>
+    ${Object.entries(count).map(([k,v])=>`${k}: ${v}`).join(', ')}<br>
+    <small>Pichle 7 din: ${average(0,7)} | Us se pehle 7 din: ${average(7,14)}</small>`;
+  const last=session[n-1],other=last&&(best===last?last.prevBest:best);
+  $('compare').innerHTML=last&&other?`<div>Aakhri (${last.score}/10)<img class="still" src="${last.img}"></div><div>Best (${other.score}/10)<img class="still" src="${other.img}"></div>`:'';
+}
+$('target').oninput=renderReport;
+renderReport();
+
+/* ---------- extras ---------- */
+$('dimBtn').onclick=()=>$('dim').classList.remove('hide');
+$('dim').onclick=()=>$('dim').classList.add('hide');
+$('warm').onclick=()=>{
+  clearInterval(warmTimer);clearInterval(countTimer);clearTimeout(stopTimer);
+  dropRecording();$('stopNow').classList.add('hide');
+  if(on)state='count';
+  let s=300;say('Warm up shuru');
+  warmTimer=setInterval(()=>{
+    s--;status(`Warm-up ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`);
+    if(s<=0){clearInterval(warmTimer);say('Warm up khatam');if(on)waitMode();else status('Warm-up khatam')}
+  },1000);
+};
+</script>
+</body>
+</html>
